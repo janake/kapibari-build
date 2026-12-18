@@ -1,0 +1,37 @@
+name: Playwright Chromium (cached)
+description: >-
+  Playwright Chromium telepítése a hosted runneren, a böngésző-binárisok cache-elésével
+  (~/.cache/ms-playwright); cache-találatnál csak az apt rendszer-függőségek települnek.
+  Előfeltétel: npm ci a megadott mappában. (A privát repo azonos nevű actionjének másolata.)
+inputs:
+  working-directory:
+    description: A Playwrightot tartalmazó npm projekt mappája (a workspace-hez képest).
+    required: false
+    default: src/kapibari-web
+runs:
+  using: composite
+  steps:
+    - name: Resolve Playwright version
+      id: pw
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        version="$(node -p "require('@playwright/test/package.json').version")"
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+    - name: Cache Playwright browsers
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-chromium-${{ runner.os }}-${{ steps.pw.outputs.version }}
+    - name: Install Chromium + system deps
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: npx playwright install --with-deps chromium >/dev/null 2>&1
+    - name: Install system deps only (cache hit)
+      if: steps.cache.outputs.cache-hit == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: npx playwright install-deps chromium >/dev/null 2>&1

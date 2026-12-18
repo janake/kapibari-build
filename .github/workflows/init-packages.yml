@@ -1,0 +1,37 @@
+name: init-packages
+
+# KAP-844: ELSŐ push az új GHCR-csomagokba (kapibari-web, kapibari-ask), egy üres (FROM scratch,
+# nulla tartalmú) `init` image-dzsel — még a valódi image-ek előtt. A GITHUB_TOKEN-nel létrejövő csomag
+# alapból a (nyilvános) repóhoz kötődik és annyira látható; a tulajdonos ezt követően állítja a csomagot
+# PRIVÁTRA (Package settings -> Danger Zone -> Change visibility), és csak UTÁNA mehet valódi image
+# (privát forrást tartalmaz). Csak workflow_dispatch; nincs privát kód, nincs titok.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  init:
+    name: Push empty init images
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ci
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ github.token }}
+      - name: Build and push empty images
+        run: |
+          set -euo pipefail
+          for name in kapibari-web kapibari-ask; do
+            image="ghcr.io/${GITHUB_REPOSITORY}/${name}:init"
+            printf 'FROM scratch\nLABEL kapibari.init="true"\n' | docker build -q -t "${image}" - >/dev/null
+            docker push -q "${image}" >/dev/null
+            echo "pushed empty ${name}:init"
+          done

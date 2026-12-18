@@ -1,0 +1,105 @@
+name: pr-ci
+
+# KAP-844: a janake/kapibari PR-jainak CI-ja (a privát ci.yml + e2e-pr.yml helyett), a nyilvános
+# repóban futva (a privát repo Actions-perce 0 marad).
+#
+# Indítás: KIZÁRÓLAG workflow_dispatch (ügynök: scripts/ci/kick-public-ci.sh; tartalék: reconciler.yml).
+# Bemenet CSAK `pr` és `sha`: a bázist (merge-base) és a main SHA-t a resolve job számolja az API-ból,
+# soha nem bemenet — így nem lehet üres diffet / hamis zöldet kicsalni. A tesztelt tartalom a
+# PR merge-eredménye a main HEAD-en (nem a PR-fej); a végeredmény a privát repo `kapibari/ci`
+# commit-statusa, amely a tesztelt SHA-t és a tesztelt main SHA-t is tartalmazza.
+# Soha nincs pull_request / pull_request_target trigger; a futási log nyilvános, ezért csak számok kerülnek bele.
+run-name: pr-ci #${{ inputs.pr }} ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: A janake/kapibari PR száma
+        required: true
+        type: string
+      sha:
+        description: A PR jelenlegi head SHA-ja (40 hexa) — a resolve job ellenőrzi
+        required: true
+        type: string
+
+concurrency:
+  group: pr-${{ inputs.pr }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  resolve:
+    name: Resolve and validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ci
+    permissions:
+      contents: read
+    outputs:
+      validated: ${{ steps.r.outputs.validated }}
+      main_sha: ${{ steps.r.outputs.main_sha }}
+      base_sha: ${{ steps.r.outputs.base_sha }}
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Validate PR head, compute main and merge-base, write pending status
+        id: r
+        env:
+          PR: ${{ inputs.pr }}
+          SHA: ${{ inputs.sha }}
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+        run: bash .github/scripts/resolve-pr.sh
+
+  tests:
+    name: Tests
+    needs: resolve
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
+    with:
+      sha: ${{ inputs.sha }}
+      main_sha: ${{ needs.resolve.outputs.main_sha }}
+      base_sha: ${{ needs.resolve.outputs.base_sha }}
+      images: true
+      oracle: true
+
+  report:
+    name: Report status
+    if: always()
+    needs: [resolve, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ci
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Write kapibari/ci status
+        env:
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+          CONTEXT: kapibari/ci
+          SHA: ${{ inputs.sha }}
+          MAIN_SHA: ${{ needs.resolve.outputs.main_sha }}
+          VALIDATED: ${{ needs.resolve.outputs.validated }}
+          FAILED_EXTRA: ${{ needs.tests.outputs.failed }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: bash .github/scripts/report.sh
+      - name: Write kapibari/oracle-gate status
+        if: needs.resolve.result == 'success' && needs.tests.result != 'cancelled'
+        env:
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+          SHA: ${{ inputs.sha }}
+          ORACLE: ${{ needs.tests.outputs.oracle_result }}
+        run: |
+          case "${ORACLE}" in
+            success) bash .github/scripts/status.sh "${SHA}" kapibari/oracle-gate success "oracle gate passed sha=${SHA}" ;;
+            failure) bash .github/scripts/status.sh "${SHA}" kapibari/oracle-gate failure "oracle gate FAILED sha=${SHA}" ;;
+            *)       bash .github/scripts/status.sh "${SHA}" kapibari/oracle-gate success "not required sha=${SHA}" ;;
+          esac

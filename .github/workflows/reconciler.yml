@@ -1,0 +1,39 @@
+name: reconciler
+
+# KAP-844: biztonsági háló a CI-indításhoz. 15 percenként egyezteti a janake/kapibari nyitott PR-jeit
+# (allow-listázott szerzők: janake, clade-janak, codex-janak, dependabot[bot]) és a main HEAD-et a
+# commit-statusokkal: ha nincs `kapibari/ci` / `kapibari/deploy`, elindítja a pr-ci / main workflow-t;
+# az elakadt `pending` státuszt (>30 perc, a hivatkozott run már nincs / befejeződött) `error`-ra állítja
+# és legfeljebb 2x újraindítja. Az ütemezett workflow-k 60 napos inaktivitás-tiltása ellen a
+# nightly.yml állapotát is figyeli, és API-n újra-engedélyezi.
+# NEM futtat privát kódot. Soha nincs pull_request/pull_request_target trigger.
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: reconciler
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  reconcile:
+    name: Reconcile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ci
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Reconcile PRs and main
+        env:
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/reconcile.sh

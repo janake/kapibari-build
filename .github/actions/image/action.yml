@@ -1,0 +1,117 @@
+name: Build (and optionally push) a container image
+description: >-
+  KAP-844: container image build a privát checkoutból (src/<context>). Az image ELŐSZÖR épül és
+  (ha van scan-marker fájl) Trivy-vizsgálaton megy át, csak utána push. A kimenet a DIGEST
+  (sha256:...): a deploy kizárólag digest szerint húz (name@sha256:...), tag-mérgezés ellen.
+  A build-kimenet quiet módban fut (a Dockerfile-lépések nem kerülnek a nyilvános logba).
+inputs:
+  context:
+    description: A build context a workspace-hez képest (pl. src/kapibari-web).
+    required: true
+  image:
+    description: Teljes image-név tag nélkül (ghcr.io/janake/kapibari-build/kapibari-web).
+    required: true
+  tag:
+    description: Az image tagje (a commit SHA).
+    required: true
+  push:
+    description: "'true' = GHCR push (csak a main-futásban)."
+    required: false
+    default: 'false'
+  token:
+    description: GHCR push token (github.token) — csak push=true esetén kell.
+    required: false
+    default: ''
+  scan-marker:
+    description: Ha ez a fájl (workspace-relatív) létezik, az image Trivy-vizsgálaton megy át push előtt.
+    required: false
+    default: ''
+outputs:
+  digest:
+    description: A pusholt image digestje (sha256:...); push nélkül üres.
+    value: ${{ steps.digest.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      id: v
+      shell: bash
+      env:
+        CONTEXT: ${{ inputs.context }}
+        IMAGE: ${{ inputs.image }}
+        TAG: ${{ inputs.tag }}
+        MARKER: ${{ inputs.scan-marker }}
+      run: |
+        set -euo pipefail
+        [[ "${CONTEXT}" =~ ^src/[A-Za-z0-9._-]+$ ]] || { echo "::error::bad context"; exit 1; }
+        [[ "${IMAGE}" =~ ^ghcr\.io/janake/kapibari-build/[a-z0-9._-]+$ ]] || { echo "::error::bad image"; exit 1; }
+        [[ "${TAG}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad tag"; exit 1; }
+        if [ -n "${MARKER}" ] && [ -f "${GITHUB_WORKSPACE}/${MARKER}" ]; then
+          echo "scan=true" >> "$GITHUB_OUTPUT"
+          mkdir -p "${RUNNER_TEMP}/ci-logs"
+        else
+          echo "scan=false" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      with:
+        driver: docker
+    - name: Log in to GHCR
+      if: inputs.push == 'true'
+      uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.repository_owner }}
+        password: ${{ inputs.token }}
+    - name: Build image (local, for the scan)
+      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      env:
+        BUILDKIT_PROGRESS: quiet
+        DOCKER_BUILD_SUMMARY: 'false'
+        DOCKER_BUILD_RECORD_UPLOAD: 'false'
+      with:
+        context: ${{ inputs.context }}
+        load: true
+        push: false
+        provenance: false
+        tags: ${{ inputs.image }}:${{ inputs.tag }}
+    - name: Scan image (Trivy)
+      if: steps.v.outputs.scan == 'true'
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        image-ref: ${{ inputs.image }}:${{ inputs.tag }}
+        severity: HIGH,CRITICAL
+        ignore-unfixed: true
+        vuln-type: os,library
+        exit-code: '1'
+        format: json
+        output: ${{ runner.temp }}/ci-logs/trivy-image.json
+    - name: Push image
+      id: push
+      if: inputs.push == 'true'
+      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      env:
+        BUILDKIT_PROGRESS: quiet
+        DOCKER_BUILD_SUMMARY: 'false'
+        DOCKER_BUILD_RECORD_UPLOAD: 'false'
+      with:
+        context: ${{ inputs.context }}
+        push: true
+        provenance: false
+        tags: ${{ inputs.image }}:${{ inputs.tag }}
+    - name: Resolve digest
+      id: digest
+      if: inputs.push == 'true'
+      shell: bash
+      env:
+        PUSHED: ${{ steps.push.outputs.digest }}
+        REF: ${{ inputs.image }}:${{ inputs.tag }}
+      run: |
+        set -euo pipefail
+        d="${PUSHED}"
+        if [ -z "${d}" ]; then
+          d="$(docker buildx imagetools inspect "${REF}" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
+        fi
+        [[ "${d}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::could not determine image digest"; exit 1; }
+        echo "digest=${d}" >> "$GITHUB_OUTPUT"
+        echo "image pushed (digest ${d:0:19}...)"
