@@ -57,7 +57,9 @@ jobs:
   tests:
     name: Tests
     needs: resolve
+    # KAP-844: secrets: inherit nélkül a hívott workflow jobjai az environment-secreteket (SOURCE_READ_TOKEN) sem kapják meg.
     uses: ./.github/workflows/tests.yml
+    secrets: inherit
     permissions:
       contents: read
     with:
