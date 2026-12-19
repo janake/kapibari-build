@@ -1,0 +1,56 @@
+name: Finish job (encrypt logs, clean up)
+description: >-
+  KAP-844: a job végén (if: always()) a részletes logok age-titkosítása a CI_AGE_RECIPIENT
+  nyilvános kulccsal és feltöltése logs-<run_id>-<név> néven (3 nap megőrzés), majd a privát
+  checkout (src/) és az SSH-kulcsok törlése. A nyilvános logba nem kerül részlet; a titkos kulcs
+  csak a tulajdonosnál / az ügynök gépén van, soha nem a repóban.
+inputs:
+  recipient:
+    description: Az age nyilvános kulcs (repo variable CI_AGE_RECIPIENT).
+    required: false
+    default: ''
+  name:
+    description: A job rövid neve (artifact-név-részlet; csak a-z, 0-9, kötőjel).
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Encrypt logs
+      id: enc
+      shell: bash
+      env:
+        RECIPIENT: ${{ inputs.recipient }}
+        JOB_NAME: ${{ inputs.name }}
+        RUN_ID: ${{ github.run_id }}
+      run: |
+        set -uo pipefail
+        dir="${CI_LOG_DIR:-${RUNNER_TEMP}/ci-logs}"
+        rm -rf "${GITHUB_WORKSPACE}/src" ~/.ssh/kapibari_edge ~/.ssh/kapibari_private 2>/dev/null || true
+        [[ "${JOB_NAME}" =~ ^[a-z0-9-]+$ ]] || { echo "bad job name"; exit 0; }
+        if [ ! -d "${dir}" ] || [ -z "$(ls -A "${dir}" 2>/dev/null)" ]; then
+          echo "no detailed logs"; exit 0
+        fi
+        if [[ ! "${RECIPIENT}" =~ ^age1[0-9a-z]{50,}$ ]]; then
+          echo "CI_AGE_RECIPIENT missing or invalid: detailed logs dropped"
+          rm -rf "${dir}"; exit 0
+        fi
+        if ! command -v age >/dev/null 2>&1; then
+          sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq age >/dev/null 2>&1
+        fi
+        out="${RUNNER_TEMP}/logs-${RUN_ID}-${JOB_NAME}.age"
+        if tar -C "${dir}" -czf - . | age -r "${RECIPIENT}" -o "${out}"; then
+          echo "file=${out}" >> "$GITHUB_OUTPUT"
+          echo "detailed logs: encrypted artifact logs-${RUN_ID}-${JOB_NAME}"
+        else
+          echo "log encryption failed: logs dropped"
+        fi
+        rm -rf "${dir}"
+    - name: Upload encrypted logs
+      if: steps.enc.outputs.file != ''
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      with:
+        name: logs-${{ github.run_id }}-${{ inputs.name }}
+        path: ${{ steps.enc.outputs.file }}
+        retention-days: 3
+        overwrite: true
+        if-no-files-found: ignore

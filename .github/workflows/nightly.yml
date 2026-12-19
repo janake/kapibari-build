@@ -1,0 +1,272 @@
+name: nightly
+
+# KAP-844: az ütemezett feladatok (a privát e2e-live.yml / course-pdf.yml / ask-archive.yml cron-jai
+# és a heti ask-audit helyett), a nyilvános repóban:
+#   02:30 naponta   watchdog (státusz-token lejárat, reconciler-tiltás) + e2e-live
+#   02:45 naponta   ask-archive (KAP-832; a munka a privát hoston fut)
+#   03:15 vasárnap  course-pdf (KAP-816; a DB-tartalom a nyilvános logba SOHA nem kerül)
+#   05:17 hétfő     ask-audit (KAP-842: pip-audit + Trivy; a sebezhetőségi lista csak titkosított logba megy)
+# Minden részlet age-titkosítva (logs-<run_id>-*), a nyilvános log csak állapotot/darabszámot tartalmaz;
+# az eredmény a privát main HEAD commit-statusa (kapibari/e2e-live, kapibari/ask-archive,
+# kapibari/course-pdf, kapibari/ask-audit, kapibari/nightly).
+on:
+  schedule:
+    - cron: '30 2 * * *'
+    - cron: '45 2 * * *'
+    - cron: '15 3 * * 0'
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Melyik nightly feladat fusson kézzel
+        required: true
+        type: choice
+        options:
+          - watchdog
+          - e2e-live
+          - ask-archive
+          - course-pdf
+          - ask-audit
+        default: watchdog
+      slug:
+        description: course-pdf — csak ez a kurzus-slug (üresen mind)
+        required: false
+        type: string
+        default: ''
+      max_days:
+        description: ask-archive — legfeljebb ennyi nap egy futásban
+        required: false
+        type: string
+        default: '31'
+
+concurrency:
+  group: nightly-${{ github.event.schedule || inputs.job }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ci
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.p.outputs.sha }}
+      do_watchdog: ${{ steps.p.outputs.do_watchdog }}
+      do_e2e: ${{ steps.p.outputs.do_e2e }}
+      do_archive: ${{ steps.p.outputs.do_archive }}
+      do_pdf: ${{ steps.p.outputs.do_pdf }}
+      do_audit: ${{ steps.p.outputs.do_audit }}
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Plan
+        id: p
+        env:
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+          SCHEDULE: ${{ github.event.schedule }}
+          JOB: ${{ inputs.job }}
+        run: bash .github/scripts/nightly-plan.sh
+
+  watchdog:
+    name: Watchdog (token expiry, schedules)
+    needs: plan
+    if: needs.plan.outputs.do_watchdog == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ci
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Watchdog
+        env:
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/watchdog.sh
+
+  e2e-live:
+    name: E2E live
+    needs: plan
+    if: needs.plan.outputs.do_e2e == 'true'
+    uses: ./.github/workflows/e2e-live.yml
+    permissions:
+      contents: read
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+
+  ask-archive:
+    name: Ask archive
+    needs: plan
+    if: needs.plan.outputs.do_archive == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ops
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ needs.plan.outputs.sha }}
+      - name: Prepare SSH keys and config
+        uses: ./.github/actions/ssh-keys
+        with:
+          edge-key: ${{ secrets.KAPIBARI_EDGE_SSH_KEY }}
+          private-key: ${{ secrets.KAPIBARI_PRIVATE_SSH_KEY }}
+          known-hosts: ${{ secrets.KAPIBARI_SSH_KNOWN_HOSTS }}
+      - name: Run archive on the private host
+        env:
+          EDGE_HOST: ${{ secrets.KAPIBARI_EDGE_HOST }}
+          EDGE_USER: ${{ secrets.KAPIBARI_EDGE_USER }}
+          PRIVATE_HOST: ${{ secrets.KAPIBARI_PRIVATE_HOST }}
+          PRIVATE_USER: ${{ secrets.KAPIBARI_PRIVATE_USER }}
+          MAX_DAYS: ${{ inputs.max_days || '31' }}
+        run: bash "${CI_SCRIPTS}/run-logged.sh" ask-archive bash "${CI_SCRIPTS}/ops-ask-archive.sh"
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: ask-archive
+
+  course-pdf:
+    name: Course PDFs
+    needs: plan
+    if: needs.plan.outputs.do_pdf == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    environment: ops
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ needs.plan.outputs.sha }}
+      - name: Prepare SSH keys and config
+        uses: ./.github/actions/ssh-keys
+        with:
+          edge-key: ${{ secrets.KAPIBARI_EDGE_SSH_KEY }}
+          private-key: ${{ secrets.KAPIBARI_PRIVATE_SSH_KEY }}
+          known-hosts: ${{ secrets.KAPIBARI_SSH_KNOWN_HOSTS }}
+      - name: Build and upload course PDFs
+        env:
+          EDGE_HOST: ${{ secrets.KAPIBARI_EDGE_HOST }}
+          EDGE_USER: ${{ secrets.KAPIBARI_EDGE_USER }}
+          PRIVATE_HOST: ${{ secrets.KAPIBARI_PRIVATE_HOST }}
+          PRIVATE_USER: ${{ secrets.KAPIBARI_PRIVATE_USER }}
+          SLUG: ${{ inputs.slug }}
+        run: bash "${CI_SCRIPTS}/run-logged.sh" course-pdf bash "${CI_SCRIPTS}/ops-course-pdf.sh"
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: course-pdf
+
+  # KAP-842: heti sebezhetőség-vizsgálat. A lock-fájlok (KAP-842) megléte esetén fut; a lista csak a titkosított logba megy.
+  ask-audit:
+    name: Ask audit (pip-audit + Trivy)
+    needs: plan
+    if: needs.plan.outputs.do_audit == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ needs.plan.outputs.sha }}
+      - name: Detect lock files
+        id: lock
+        run: |
+          if [ -f src/kapibari-ask/requirements.lock ] && [ -f src/kapibari-ask/requirements-dev.lock ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "ask-audit skipped: no hash-lock files yet"
+          fi
+      - name: pip-audit
+        if: steps.lock.outputs.present == 'true'
+        working-directory: src/kapibari-ask
+        run: |
+          python3 -m venv .venv
+          bash "${CI_SCRIPTS}/run-logged.sh" audit-pip-install .venv/bin/pip install --no-cache-dir --require-hashes --no-deps -r requirements-dev.lock
+          bash "${CI_SCRIPTS}/run-logged.sh" audit-pip-audit .venv/bin/pip-audit -r requirements.lock --no-deps --disable-pip --strict
+      - name: Build and scan the image (Trivy)
+        if: steps.lock.outputs.present == 'true' && !cancelled()
+        uses: ./.github/actions/image
+        with:
+          context: src/kapibari-ask
+          image: ghcr.io/janake/kapibari-build/kapibari-ask
+          tag: ${{ needs.plan.outputs.sha }}
+          push: 'false'
+          scan-marker: src/kapibari-ask/requirements.lock
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: ask-audit
+
+  report:
+    name: Report statuses
+    if: always()
+    needs: [plan, watchdog, e2e-live, ask-archive, course-pdf, ask-audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ci
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Write statuses
+        if: needs.plan.result == 'success'
+        env:
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          for pair in "e2e-live:kapibari/e2e-live" "ask-archive:kapibari/ask-archive" "course-pdf:kapibari/course-pdf" "ask-audit:kapibari/ask-audit"; do
+            job="${pair%%:*}"; ctx="${pair#*:}"
+            r="$(jq -r --arg j "${job}" '.[$j].result // "skipped"' <<<"${NEEDS_JSON}")"
+            case "${r}" in
+              success|failure) bash .github/scripts/status.sh "${SHA}" "${ctx}" "${r}" "nightly ${r} sha=${SHA}" ;;
+            esac
+          done

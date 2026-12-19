@@ -1,0 +1,74 @@
+name: E2E live (reusable)
+
+# KAP-844: az élő környezet (https://kapibari.prodet.org) Playwright-smoke-ja + a Keycloak
+# token-exchange regressziós teszt (KAP-673). Hívja a main.yml (deploy után) és a nightly.yml.
+# Az `e2e` environment (main-only) adja az opcionális teszt-hitelesítő adatokat (E2E_TEST_USER,
+# E2E_TEST_PASSWORD, E2E_CLIENT_ID, E2E_CLIENT_SECRET); nélkülük a hitelesített suite kimarad (mint eddig).
+# A Playwright-riport és minden részlet age-titkosítva kerül fel (logs-<run_id>-e2e-live), nyilvános artifact nincs.
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: A tesztelt privát commit (40 hexa) — a checkout a specekhez kell.
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  live-e2e:
+    name: Playwright against the live environment
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: e2e
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: src/kapibari-web/package-lock.json
+      - name: Disable problem matchers
+        run: |
+          for o in tsc eslint-stylish eslint-compact; do echo "::remove-matcher owner=${o}::"; done
+      - name: Install web dependencies
+        working-directory: src/kapibari-web
+        run: bash "${CI_SCRIPTS}/run-logged.sh" e2e-npm-ci npm ci
+      - name: Install Playwright chromium
+        uses: ./.github/actions/playwright-chromium
+      - name: Smoke against the live environment
+        working-directory: src/kapibari-web
+        env:
+          E2E_BASE_URL: https://kapibari.prodet.org
+          E2E_TEST_USER: ${{ secrets.E2E_TEST_USER }}
+          E2E_TEST_PASSWORD: ${{ secrets.E2E_TEST_PASSWORD }}
+          E2E_CLIENT_ID: ${{ secrets.E2E_CLIENT_ID }}
+          E2E_CLIENT_SECRET: ${{ secrets.E2E_CLIENT_SECRET }}
+        run: bash "${CI_SCRIPTS}/run-logged.sh" e2e-playwright npx playwright test e2e/auth-smoke.spec.ts --project=chromium
+      - name: Keycloak token-exchange smoke (KAP-673 regression)
+        working-directory: src
+        run: bash "${CI_SCRIPTS}/run-logged.sh" e2e-token-exchange bash scripts/keycloak-token-exchange-smoke.sh kapibari https://kc.prodet.org
+      - name: Keep the Playwright report (encrypted with the logs)
+        if: always()
+        run: |
+          mkdir -p "${RUNNER_TEMP}/ci-logs"
+          cp -r src/kapibari-web/playwright-report "${RUNNER_TEMP}/ci-logs/playwright-report" 2>/dev/null || true
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: e2e-live

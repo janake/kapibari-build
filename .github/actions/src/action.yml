@@ -1,0 +1,73 @@
+name: Private source checkout
+description: >-
+  KAP-844: a privát janake/kapibari repo checkoutja a src/ mappába egy ELLENŐRZÖTT 40-hexa SHA-n
+  (persist-credentials: false — a token nem marad a .git/config-ban). Opcionálisan (main-sha) a PR-t
+  a main HEAD-re mergeli (merge-teszt: a PR-CI nem a PR-fejet, hanem az eredményt teszteli).
+  A hívó jobnak a finish action `if: always()` lépésével törölnie kell a src/ mappát.
+inputs:
+  token:
+    description: SOURCE_READ_TOKEN (fine-grained PAT, csak janake/kapibari, Contents read).
+    required: true
+  ref:
+    description: A checkoutolt commit teljes SHA-ja.
+    required: true
+  main-sha:
+    description: Ha meg van adva, a checkout után erre a main SHA-ra áll és ide mergeli a ref-et.
+    required: false
+    default: ''
+  fetch-depth:
+    description: Fetch mélység (a merge-hez és a git diff-hez 0 = teljes történet).
+    required: false
+    default: '1'
+  allow-conflict:
+    description: "'true' esetén merge-konfliktusnál a lépés nem bukik, csak conflict=true a kimenet."
+    required: false
+    default: 'false'
+outputs:
+  conflict:
+    description: "'true', ha a PR nem mergelhető tisztán a main-be."
+    value: ${{ steps.merge.outputs.conflict }}
+runs:
+  using: composite
+  steps:
+    - name: Validate refs
+      shell: bash
+      env:
+        REF: ${{ inputs.ref }}
+        MAIN_SHA: ${{ inputs.main-sha }}
+      run: |
+        [[ "${REF}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid ref"; exit 1; }
+        [[ -z "${MAIN_SHA}" || "${MAIN_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid main-sha"; exit 1; }
+    - name: Checkout private source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: janake/kapibari
+        ref: ${{ inputs.ref }}
+        token: ${{ inputs.token }}
+        path: src
+        persist-credentials: false
+        fetch-depth: ${{ inputs.main-sha != '' && '0' || inputs.fetch-depth }}
+    - name: Merge test onto main
+      id: merge
+      shell: bash
+      env:
+        SHA: ${{ inputs.ref }}
+        MAIN_SHA: ${{ inputs.main-sha }}
+        ALLOW_CONFLICT: ${{ inputs.allow-conflict }}
+      run: |
+        set -euo pipefail
+        if [ -z "${MAIN_SHA}" ]; then
+          echo "conflict=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        cd src
+        g() { git -c user.name=ci -c user.email=ci@invalid "$@"; }
+        g checkout -q --detach "${MAIN_SHA}" >/dev/null 2>&1 || { echo "::error::main sha is not available"; exit 1; }
+        if g merge -q --no-edit --no-ff "${SHA}" >/dev/null 2>&1; then
+          echo "conflict=false" >> "$GITHUB_OUTPUT"
+        else
+          g merge --abort >/dev/null 2>&1 || true
+          echo "conflict=true" >> "$GITHUB_OUTPUT"
+          echo "merge conflict (PR does not merge cleanly onto main)"
+          [ "${ALLOW_CONFLICT}" = "true" ] || exit 1
+        fi

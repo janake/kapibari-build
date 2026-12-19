@@ -1,0 +1,590 @@
+name: Tests (reusable)
+
+# KAP-844: a janake/kapibari komponens-tesztjei (a privát ci.yml jobjainak megfelelője), újrahasznosítva
+# a pr-ci.yml és a main.yml által. A nyilvános log CSAK számokat / állapotot tartalmaz: minden privát
+# kód kimenete fájlba megy (run-logged.sh), job végén age-titkosítva töltődik fel (finish action).
+# Soha nincs pull_request / pull_request_target trigger. A jobok `ci` environmentet használnak
+# (SOURCE_READ_TOKEN); a státusz-token itt NINCS — privát kódot futtató job nem lát státusz-írási jogot.
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: A tesztelt privát commit (40 hexa).
+        type: string
+        required: true
+      main_sha:
+        description: Ha meg van adva, a sha-t erre a main SHA-ra mergeljük (merge-teszt, PR-CI).
+        type: string
+        required: false
+        default: ''
+      base_sha:
+        description: A változás-detektálás bázisa (üres = minden komponens).
+        type: string
+        required: false
+        default: ''
+      images:
+        description: Image-build (push nélkül) a Dockerfile-lánc / ask érintésekor (PR-CI).
+        type: boolean
+        required: false
+        default: false
+      oracle:
+        description: Oracle-kapu (Flyway valódi Oracle-ön), ha migráció változott (PR-CI).
+        type: boolean
+        required: false
+        default: false
+    outputs:
+      failed:
+        description: A bukott komponensek vesszős listája (üres = nincs).
+        value: ${{ jobs.summary.outputs.failed }}
+      oracle_result:
+        description: Az Oracle-kapu eredménye (success|failure|skipped).
+        value: ${{ jobs.summary.outputs.oracle_result }}
+      conflict:
+        value: ${{ jobs.changes.outputs.conflict }}
+      web:
+        value: ${{ jobs.changes.outputs.web }}
+      backend:
+        value: ${{ jobs.changes.outputs.backend }}
+      gateway:
+        value: ${{ jobs.changes.outputs.gateway }}
+      mobile:
+        value: ${{ jobs.changes.outputs.mobile }}
+      ask:
+        value: ${{ jobs.changes.outputs.ask }}
+      migrations:
+        value: ${{ jobs.changes.outputs.migrations }}
+      backend_deploy:
+        value: ${{ jobs.changes.outputs.backend_deploy }}
+      edge_deploy:
+        value: ${{ jobs.changes.outputs.edge_deploy }}
+      ask_deploy:
+        value: ${{ jobs.changes.outputs.ask_deploy }}
+
+permissions: {}
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    outputs:
+      conflict: ${{ steps.src.outputs.conflict }}
+      web: ${{ steps.diff.outputs.web }}
+      backend: ${{ steps.diff.outputs.backend }}
+      gateway: ${{ steps.diff.outputs.gateway }}
+      mobile: ${{ steps.diff.outputs.mobile }}
+      ask: ${{ steps.diff.outputs.ask }}
+      migrations: ${{ steps.diff.outputs.migrations }}
+      web_image: ${{ steps.diff.outputs.web_image }}
+      backend_deploy: ${{ steps.diff.outputs.backend_deploy }}
+      edge_deploy: ${{ steps.diff.outputs.edge_deploy }}
+      ask_deploy: ${{ steps.diff.outputs.ask_deploy }}
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source (merge-test)
+        id: src
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+          main-sha: ${{ inputs.main_sha }}
+          fetch-depth: '0'
+          allow-conflict: 'true'
+      - name: Detect changed components
+        id: diff
+        if: steps.src.outputs.conflict != 'true'
+        env:
+          BASE: ${{ inputs.base_sha }}
+          SHA: ${{ inputs.sha }}
+        run: bash "${CI_SCRIPTS}/changes.sh"
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: changes
+
+  # Repo checks: secret scan (csak darabszám a nyilvános logban) + .env.example placeholder-ellenőrzés.
+  checks:
+    name: Repo checks (secret scan, env examples)
+    needs: changes
+    if: needs.changes.outputs.conflict != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+          main-sha: ${{ inputs.main_sha }}
+          fetch-depth: '0'
+      - name: Install ripgrep
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq ripgrep >/dev/null 2>&1
+          fi
+          command -v rg >/dev/null
+      - name: Repository secret scan
+        env:
+          SECRET_SCAN_REPORT: ${{ runner.temp }}/ci-logs/secret-scan-report.txt
+        run: |
+          mkdir -p "${RUNNER_TEMP}/ci-logs"
+          cd src
+          rc=0
+          bash "${CI_SCRIPTS}/run-logged.sh" secret-scan bash scripts/secret-scan.sh --counts || rc=$?
+          n="$(grep -ahoE '^findings=[A-Za-z0-9]+' "${RUNNER_TEMP}/ci-logs/secret-scan.log" 2>/dev/null | tail -n1 || true)"
+          echo "secret-scan ${n:-findings=unknown}"
+          exit "${rc}"
+      - name: Verify env examples contain only placeholder values
+        run: |
+          cd src
+          bash "${CI_SCRIPTS}/env-examples.sh"
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: checks
+
+  web:
+    name: Web build + tests
+    needs: changes
+    if: needs.changes.outputs.conflict != 'true' && needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+          main-sha: ${{ inputs.main_sha }}
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/kapibari-web/package-lock.json
+      - name: Disable problem matchers
+        run: |
+          for o in tsc eslint-stylish eslint-compact; do echo "::remove-matcher owner=${o}::"; done
+      - name: Install, build, test
+        working-directory: src/kapibari-web
+        run: |
+          bash "${CI_SCRIPTS}/run-logged.sh" web-npm-ci npm ci
+          bash "${CI_SCRIPTS}/run-logged.sh" web-build npm run build
+          bash "${CI_SCRIPTS}/run-logged.sh" web-test npm test
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: web
+
+  backend:
+    name: Backend Maven package
+    needs: changes
+    if: needs.changes.outputs.conflict != 'true' && needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+          main-sha: ${{ inputs.main_sha }}
+      - name: Set up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - name: Disable problem matchers
+        run: echo "::remove-matcher owner=java::"
+      - name: Package
+        working-directory: src/kapibari-backend
+        env:
+          DB_PASSWORD: ci-placeholder
+          KEYCLOAK_ISSUER_URI: https://kc.prodet.org/realms/kapibari
+        run: bash "${CI_SCRIPTS}/run-logged.sh" backend-package mvn -B -ntp clean package
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: backend
+
+  gateway:
+    name: Gateway Maven package
+    needs: changes
+    if: needs.changes.outputs.conflict != 'true' && needs.changes.outputs.gateway == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+          main-sha: ${{ inputs.main_sha }}
+      - name: Set up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - name: Disable problem matchers
+        run: echo "::remove-matcher owner=java::"
+      - name: Package
+        working-directory: src/kapibari-gateway
+        env:
+          KEYCLOAK_ISSUER_URI: https://kc.prodet.org/realms/kapibari
+        run: bash "${CI_SCRIPTS}/run-logged.sh" gateway-package mvn -B -ntp clean package
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: gateway
+
+  mobile:
+    name: Mobile dependencies + TypeScript check
+    needs: changes
+    if: needs.changes.outputs.conflict != 'true' && needs.changes.outputs.mobile == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+          main-sha: ${{ inputs.main_sha }}
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/kapibari-mobile/package-lock.json
+      - name: Disable problem matchers
+        run: |
+          for o in tsc eslint-stylish eslint-compact; do echo "::remove-matcher owner=${o}::"; done
+      - name: Install and typecheck
+        working-directory: src/kapibari-mobile
+        run: |
+          bash "${CI_SCRIPTS}/run-logged.sh" mobile-npm-ci npm ci
+          bash "${CI_SCRIPTS}/run-logged.sh" mobile-tsc npx tsc --noEmit
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: mobile
+
+  # kapibari-ask: ruff + pytest (+ a KAP-842 hash-lock / pip-audit, ha a lock-fájlok már léteznek).
+  ask:
+    name: Ask service (ruff, pytest, pip-audit)
+    needs: changes
+    if: needs.changes.outputs.conflict != 'true' && needs.changes.outputs.ask == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+          main-sha: ${{ inputs.main_sha }}
+      - name: Install dependencies
+        working-directory: src/kapibari-ask
+        run: |
+          python3 -m venv .venv
+          if [ -f requirements-dev.lock ]; then
+            bash "${CI_SCRIPTS}/run-logged.sh" ask-pip-lock .venv/bin/pip install --no-cache-dir --require-hashes --no-deps -r requirements-dev.lock
+            bash "${CI_SCRIPTS}/run-logged.sh" ask-check-lock python3 check_lock.py
+          else
+            bash "${CI_SCRIPTS}/run-logged.sh" ask-pip .venv/bin/pip install --no-cache-dir -r requirements-dev.txt
+          fi
+      - name: Lint and unit tests
+        working-directory: src/kapibari-ask
+        run: |
+          bash "${CI_SCRIPTS}/run-logged.sh" ask-ruff .venv/bin/ruff check .
+          bash "${CI_SCRIPTS}/run-logged.sh" ask-pytest .venv/bin/pytest
+          bash "${CI_SCRIPTS}/run-logged.sh" ask-archive-pytest .venv/bin/pytest ../deploy/ask-archive/tests -p no:cacheprovider
+      - name: Known vulnerabilities (pip-audit)
+        working-directory: src/kapibari-ask
+        run: |
+          if [ -f requirements.lock ]; then
+            bash "${CI_SCRIPTS}/run-logged.sh" ask-pip-audit .venv/bin/pip-audit -r requirements.lock --no-deps --disable-pip --strict
+          else
+            echo "pip-audit skipped (no requirements.lock yet)"
+          fi
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: ask
+
+  # Image-build push NÉLKÜL (PR-CI). Main-on a push-os build a main.yml-ben van.
+  web-image:
+    name: Web container image (build only)
+    needs: [changes, web]
+    if: inputs.images && needs.web.result == 'success' && needs.changes.outputs.web_image == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+          main-sha: ${{ inputs.main_sha }}
+      - name: Build web image
+        uses: ./.github/actions/image
+        with:
+          context: src/kapibari-web
+          image: ghcr.io/janake/kapibari-build/kapibari-web
+          tag: ${{ inputs.sha }}
+          push: 'false'
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: web-image
+
+  ask-image:
+    name: Ask container image (build + scan only)
+    needs: [changes, ask]
+    if: inputs.images && needs.ask.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+          main-sha: ${{ inputs.main_sha }}
+      - name: Build ask image
+        uses: ./.github/actions/image
+        with:
+          context: src/kapibari-ask
+          image: ghcr.io/janake/kapibari-build/kapibari-ask
+          tag: ${{ inputs.sha }}
+          push: 'false'
+          scan-marker: src/kapibari-ask/requirements.lock
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: ask-image
+
+  # Az e2e-pr.yml megfelelője: a Flyway valódi Oracle-ön fut merge előtt (KAP-603/604 incidens).
+  oracle:
+    name: Oracle gate (migrations on real Oracle)
+    needs: changes
+    if: inputs.oracle && needs.changes.outputs.conflict != 'true' && needs.changes.outputs.migrations == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: ci
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+          main-sha: ${{ inputs.main_sha }}
+      - name: Disk guard
+        run: |
+          avail=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          echo "free disk: ${avail}G (min 9G)"
+          [ "${avail}" -ge 9 ]
+      - name: Set up Java 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Disable problem matchers
+        run: |
+          for o in java tsc eslint-stylish eslint-compact; do echo "::remove-matcher owner=${o}::"; done
+      - name: Build backend jar (without tests)
+        run: bash "${CI_SCRIPTS}/run-logged.sh" oracle-mvn-package mvn -B -ntp -q -f src/kapibari-backend/pom.xml package -DskipTests
+      - name: Start Oracle Free
+        run: |
+          docker rm -f e2e-oracle >/dev/null 2>&1 || true
+          bash "${CI_SCRIPTS}/run-logged.sh" oracle-start docker run -d --name e2e-oracle --network host \
+            -e ORACLE_PASSWORD=e2e_admin_pw -e APP_USER=kapibari -e APP_USER_PASSWORD=kapibari_e2e \
+            docker.io/gvenzl/oracle-free:23-slim-faststart
+          for _ in $(seq 1 60); do
+            docker exec e2e-oracle healthcheck.sh >/dev/null 2>&1 && break
+            sleep 5
+          done
+          docker exec e2e-oracle healthcheck.sh >/dev/null 2>&1 || { echo "oracle did not become healthy"; exit 1; }
+          echo "oracle healthy"
+      - name: Start backend (e2e profile)
+        run: |
+          mkdir -p "${RUNNER_TEMP}/ci-logs"
+          nohup java -jar src/kapibari-backend/target/kapibari-backend-*.jar --spring.profiles.active=e2e \
+            > "${RUNNER_TEMP}/ci-logs/oracle-backend.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -sf http://localhost:8081/actuator/health | grep -q UP && { echo "backend up (flyway applied)"; exit 0; }
+            sleep 3
+          done
+          echo "backend did not start"
+          exit 1
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: src/kapibari-web/package-lock.json
+      - name: Build and serve web (vite preview)
+        working-directory: src/kapibari-web
+        run: |
+          bash "${CI_SCRIPTS}/run-logged.sh" oracle-npm-ci npm ci
+          bash "${CI_SCRIPTS}/run-logged.sh" oracle-web-build npm run build
+          nohup npx vite preview --port 4173 > "${RUNNER_TEMP}/ci-logs/oracle-web.log" 2>&1 &
+          for _ in $(seq 1 20); do
+            curl -sf http://localhost:4173 >/dev/null && { echo "web preview up"; exit 0; }
+            sleep 2
+          done
+          echo "web preview did not start"
+          exit 1
+      - name: Install Playwright browsers
+        uses: ./.github/actions/playwright-chromium
+      - name: Run auth smoke against the PR build
+        working-directory: src/kapibari-web
+        env:
+          E2E_BASE_URL: http://localhost:4173
+        run: bash "${CI_SCRIPTS}/run-logged.sh" oracle-playwright npx playwright test e2e/auth-smoke.spec.ts --project=chromium
+      - name: Teardown
+        if: always()
+        run: |
+          docker rm -f e2e-oracle >/dev/null 2>&1 || true
+          pkill -f 'kapibari-backend.*\.jar' 2>/dev/null || true
+          pkill -f 'vite preview' 2>/dev/null || true
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: oracle
+
+  summary:
+    name: Summary
+    if: always()
+    needs: [changes, checks, web, backend, gateway, mobile, ask, web-image, ask-image, oracle]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      failed: ${{ steps.s.outputs.failed }}
+      oracle_result: ${{ steps.s.outputs.oracle_result }}
+    steps:
+      - name: Summarize
+        id: s
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          failed="$(jq -r '[to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key] | join(",")' <<<"${NEEDS_JSON}")"
+          if [ "$(jq -r '.changes.outputs.conflict // "false"' <<<"${NEEDS_JSON}")" = "true" ]; then
+            failed="${failed}${failed:+,}merge-conflict"
+          fi
+          echo "failed=${failed}" >> "$GITHUB_OUTPUT"
+          echo "oracle_result=$(jq -r '.oracle.result' <<<"${NEEDS_JSON}")" >> "$GITHUB_OUTPUT"
+          echo "tests: ${failed:-all green}"

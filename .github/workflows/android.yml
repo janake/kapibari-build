@@ -1,0 +1,157 @@
+name: android
+
+# KAP-844: az Android APK-build (a privát build-android.yml megfelelője), a nyilvános repóban.
+# Indítás: workflow_dispatch (a main.yml `android-kick` jobja mobil-változásnál, vagy kézzel).
+# Őr: csak a privát main jelenlegi HEAD-jéről épít és publikál (régi SHA-ból nem megy APK az OCI-ba).
+# A `release` environment (main-only) adja az OCI PAR URL-eket. A versionCode = ANDROID_BUILD_OFFSET
+# (repo variable, alap 10000) + a futás sorszáma, hogy a korábbi (privát repós) buildszámoknál
+# nagyobb maradjon — Android nem enged alacsonyabb versionCode-ra frissítést.
+# A Gradle/Expo kimenet fájlba megy (age-titkosítva töltődik fel); a nyilvános logba csak állapot kerül.
+run-name: android ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: A janake/kapibari main HEAD SHA-ja (40 hexa)
+        required: true
+        type: string
+
+concurrency:
+  group: android
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  guard:
+    name: Guard (sha is main HEAD)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ci
+    permissions:
+      contents: read
+    outputs:
+      ok: ${{ steps.g.outputs.ok }}
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check sha
+        id: g
+        env:
+          SHA: ${{ inputs.sha }}
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+        run: bash .github/scripts/guard-head.sh
+
+  apk:
+    name: Android APK
+    needs: guard
+    if: needs.guard.outputs.ok == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    environment: release
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+      EXPO_PUBLIC_API_BASE_URL: https://kapibari.prodet.org
+      EXPO_PUBLIC_KEYCLOAK_ISSUER_URI: https://kc.prodet.org/realms/kapibari
+      EXPO_PUBLIC_KEYCLOAK_CLIENT_ID: kapibari-mobile
+      EXPO_PUBLIC_APP_SCHEME: kapibari
+      EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: 1086399595943-guhvffhgljdi8ml7e76330jnm4bmro5b.apps.googleusercontent.com
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/kapibari-mobile/package-lock.json
+      # A runner default JDK-ja (25) az AGP-nek nem jó: Temurin 21 (KAP-226).
+      - name: Set up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Disable problem matchers
+        run: |
+          for o in java tsc eslint-stylish eslint-compact; do echo "::remove-matcher owner=${o}::"; done
+      - name: Install dependencies and patch foojay-resolver (KAP-226)
+        working-directory: src/kapibari-mobile
+        run: |
+          bash "${CI_SCRIPTS}/run-logged.sh" android-npm-ci npm ci
+          f=node_modules/@react-native/gradle-plugin/settings.gradle.kts
+          test -f "$f"
+          sed -i 's/foojay-resolver-convention")\.version("0\.5\.0")/foojay-resolver-convention").version("1.0.0")/' "$f"
+          ! grep -q 'foojay-resolver-convention")\.version("0\.5\.0")' "$f"
+          echo "foojay patch ok"
+      - name: Set Android version metadata
+        working-directory: src/kapibari-mobile
+        env:
+          BUILD_NUMBER_OFFSET: ${{ vars.ANDROID_BUILD_OFFSET || '10000' }}
+        run: |
+          [[ "${BUILD_NUMBER_OFFSET}" =~ ^[0-9]{1,7}$ ]] || { echo "::error::bad ANDROID_BUILD_OFFSET"; exit 1; }
+          export BUILD_NUMBER=$(( BUILD_NUMBER_OFFSET + GITHUB_RUN_NUMBER ))
+          node -e "const fs=require('fs');const p='app.json';const j=JSON.parse(fs.readFileSync(p));const v=j.expo.version.split('.');v[2]=process.env.BUILD_NUMBER;j.expo.version=v.join('.');j.expo.android=j.expo.android||{};j.expo.android.versionCode=Number(process.env.BUILD_NUMBER);fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n');"
+          echo "APP_VERSION=$(node -p "require('./app.json').expo.version")" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=${BUILD_NUMBER}" >> "$GITHUB_ENV"
+          echo "version metadata set (build number ${BUILD_NUMBER})"
+      - name: Generate Android project
+        working-directory: src/kapibari-mobile
+        run: bash "${CI_SCRIPTS}/run-logged.sh" android-prebuild npx expo prebuild --platform android --no-install
+      - name: Set up Android SDK (KAP-226)
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.1.12297006'
+      - name: Cache Gradle
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('src/kapibari-mobile/package-lock.json') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+      - name: Build release APK with Gradle
+        working-directory: src/kapibari-mobile
+        env:
+          EXPO_PUBLIC_APP_VERSION: ${{ env.APP_VERSION }}
+          EXPO_PUBLIC_BUILD_NUMBER: ${{ env.BUILD_NUMBER }}
+          GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g -Dkotlin.compiler.execution.strategy=in-process"
+        run: |
+          rm -rf "${TMPDIR:-/tmp}"/metro-* "${TMPDIR:-/tmp}"/haste-map-* node_modules/.cache 2>/dev/null || true
+          {
+            echo "EXPO_PUBLIC_API_BASE_URL=$EXPO_PUBLIC_API_BASE_URL"
+            echo "EXPO_PUBLIC_KEYCLOAK_ISSUER_URI=$EXPO_PUBLIC_KEYCLOAK_ISSUER_URI"
+            echo "EXPO_PUBLIC_KEYCLOAK_CLIENT_ID=$EXPO_PUBLIC_KEYCLOAK_CLIENT_ID"
+            echo "EXPO_PUBLIC_APP_SCHEME=$EXPO_PUBLIC_APP_SCHEME"
+            echo "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID=$EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID"
+            echo "EXPO_PUBLIC_APP_VERSION=$EXPO_PUBLIC_APP_VERSION"
+            echo "EXPO_PUBLIC_BUILD_NUMBER=$EXPO_PUBLIC_BUILD_NUMBER"
+          } > .env
+          cd android
+          bash "${CI_SCRIPTS}/run-logged.sh" android-gradle ./gradlew --no-daemon assembleRelease -PreactNativeArchitectures=arm64-v8a
+      # KAP-783: egyetlen csatorna (stable/); a feltöltések OCI CLI nélkül, PAR URL-lel (scripts/ci/oci-par-put.sh).
+      - name: Upload APK and version metadata to OCI
+        working-directory: src/kapibari-mobile
+        env:
+          OCI_OBJECT_STORAGE_PUT_URL: ${{ secrets.OCI_OBJECT_STORAGE_PUT_URL }}
+          OCI_APKS_PAR_URL: ${{ secrets.OCI_APKS_PAR_URL }}
+          SHA: ${{ inputs.sha }}
+        run: bash "${CI_SCRIPTS}/run-logged.sh" android-upload bash "${CI_SCRIPTS}/android-upload.sh"
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: android

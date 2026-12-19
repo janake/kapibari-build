@@ -1,0 +1,55 @@
+name: Kapibari SSH keys (public CI)
+description: >-
+  KAP-844: deploy SSH-kulcsok és ssh-config a nyilvános CI-hoz (a privát repo KAP-842-es
+  ssh-keys actionjére építve). A host-kulcs-ellenőrzés KÖTELEZŐ: a known-hosts input (secret),
+  ennek hiányában a privát checkout pinelt deploy/ssh/known_hosts fájlja kell; ha egyik sincs,
+  a lépés hibával leáll. StrictHostKeyChecking mindig `yes` (nincs accept-new / TOFU).
+inputs:
+  edge-key:
+    description: Az edge host privát SSH-kulcsa (KAPIBARI_EDGE_SSH_KEY).
+    required: true
+  private-key:
+    description: A private (backend) host privát SSH-kulcsa (KAPIBARI_PRIVATE_SSH_KEY); üresen kihagyva.
+    required: false
+    default: ''
+  known-hosts:
+    description: known_hosts tartalom (mindkét host kulcsával) — secret.
+    required: false
+    default: ''
+  pinned-file:
+    description: Tartalék - a privát checkoutban pinelt, PUBLIKUS host-kulcsokat tartalmazó fájl.
+    required: false
+    default: src/deploy/ssh/known_hosts
+runs:
+  using: composite
+  steps:
+    - name: Write SSH keys and config
+      shell: bash
+      env:
+        EDGE_KEY: ${{ inputs.edge-key }}
+        PRIVATE_KEY: ${{ inputs.private-key }}
+        KNOWN_HOSTS: ${{ inputs.known-hosts }}
+        PINNED: ${{ inputs.pinned-file }}
+      run: |
+        set -euo pipefail
+        [ -n "${EDGE_KEY}" ] || { echo "::error::edge key missing"; exit 1; }
+        install -m 700 -d ~/.ssh
+        printf '%s\n' "${EDGE_KEY}" > ~/.ssh/kapibari_edge
+        chmod 600 ~/.ssh/kapibari_edge
+        if [ -n "${PRIVATE_KEY}" ]; then
+          printf '%s\n' "${PRIVATE_KEY}" > ~/.ssh/kapibari_private
+          chmod 600 ~/.ssh/kapibari_private
+        fi
+        : > ~/.ssh/known_hosts
+        if [ -n "${KNOWN_HOSTS}" ]; then
+          printf '%s\n' "${KNOWN_HOSTS}" >> ~/.ssh/known_hosts
+        elif [ -s "${GITHUB_WORKSPACE}/${PINNED}" ]; then
+          cat "${GITHUB_WORKSPACE}/${PINNED}" >> ~/.ssh/known_hosts
+        fi
+        if [ ! -s ~/.ssh/known_hosts ]; then
+          echo "::error::no host keys (known-hosts input empty and pinned file missing): refusing to connect without host-key verification"
+          exit 1
+        fi
+        chmod 600 ~/.ssh/known_hosts
+        printf 'Host *\n  StrictHostKeyChecking yes\n  UserKnownHostsFile ~/.ssh/known_hosts\n' > ~/.ssh/config
+        chmod 600 ~/.ssh/config

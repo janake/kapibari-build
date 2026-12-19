@@ -1,0 +1,403 @@
+name: main
+
+# KAP-844: a janake/kapibari main-ágának CI/CD-je (a privát ci.yml push-útvonala + deploy-*.yml +
+# e2e-live.yml helyett), a nyilvános repóban futva (privát perc: 0).
+#
+# Indítás: KIZÁRÓLAG workflow_dispatch (ügynök: scripts/ci/kick-public-ci.sh main; tartalék: reconciler.yml).
+# Bemenet CSAK `sha`; a bázis az utolsó SIKERES `kapibari/deploy` státuszú main-commit (API-ból),
+# sosem bemenet. Deploy-őr: az SHA a privát main HEAD őse/maga a HEAD, ÉS maga a HEAD vagy az utolsó
+# deploy leszármazottja — régi SHA-ra visszagörgetés (rollback) nem megy át.
+# Folyamat: resolve -> tests (változott komponensek) -> image-build + push (digest!) ->
+# deploy digest szerint, csak ha az adott komponens a bázis óta változott -> egy e2e-live -> státusz.
+# Egyszerre egy main-futás (concurrency `main`, nincs cancel): a várakozó futások közül a legújabb marad,
+# ez a bázis-alapú logika miatt rendben van. Soha nincs pull_request/pull_request_target trigger;
+# a futási log nyilvános — csak számok és állapotok kerülnek bele.
+run-name: main ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: A janake/kapibari main commit SHA-ja (40 hexa) — a resolve job ellenőrzi
+        required: true
+        type: string
+
+concurrency:
+  group: main
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  resolve:
+    name: Resolve and guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ci
+    permissions:
+      contents: read
+    outputs:
+      validated: ${{ steps.r.outputs.validated }}
+      deploy_ok: ${{ steps.r.outputs.deploy_ok }}
+      reason: ${{ steps.r.outputs.reason }}
+      write_status: ${{ steps.r.outputs.write_status }}
+      base_sha: ${{ steps.r.outputs.base_sha }}
+      head_sha: ${{ steps.r.outputs.head_sha }}
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Validate sha, find the last deploy, guard, write pending status
+        id: r
+        env:
+          SHA: ${{ inputs.sha }}
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+        run: bash .github/scripts/resolve-main.sh
+
+  tests:
+    name: Tests
+    needs: resolve
+    if: needs.resolve.outputs.deploy_ok == 'true'
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
+    with:
+      sha: ${{ inputs.sha }}
+      base_sha: ${{ needs.resolve.outputs.base_sha }}
+      images: false
+      oracle: false
+
+  native-backend:
+    name: Native backend image
+    needs: [resolve, tests]
+    if: needs.tests.result == 'success' && needs.tests.outputs.backend == 'true'
+    uses: ./.github/workflows/build-native.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      sha: ${{ inputs.sha }}
+      component: backend
+      push: true
+      latest: false
+
+  native-gateway:
+    name: Native gateway image
+    needs: [resolve, tests]
+    if: needs.tests.result == 'success' && needs.tests.outputs.gateway == 'true'
+    uses: ./.github/workflows/build-native.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      sha: ${{ inputs.sha }}
+      component: gateway
+      push: true
+      latest: false
+
+  web-image:
+    name: Web image
+    needs: [resolve, tests]
+    if: needs.tests.result == 'success' && needs.tests.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ci
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.img.outputs.digest }}
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+      - name: Build and push web image
+        id: img
+        uses: ./.github/actions/image
+        with:
+          context: src/kapibari-web
+          image: ghcr.io/janake/kapibari-build/kapibari-web
+          tag: ${{ inputs.sha }}
+          push: 'true'
+          token: ${{ github.token }}
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: web-image
+
+  ask-image:
+    name: Ask image
+    needs: [resolve, tests]
+    if: needs.tests.result == 'success' && needs.tests.outputs.ask == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ci
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.img.outputs.digest }}
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+      # KAP-842: scan előbb, push csak tiszta image-re (a Trivy a lock-fájl megléte esetén fut).
+      - name: Build, scan and push ask image
+        id: img
+        uses: ./.github/actions/image
+        with:
+          context: src/kapibari-ask
+          image: ghcr.io/janake/kapibari-build/kapibari-ask
+          tag: ${{ inputs.sha }}
+          push: 'true'
+          token: ${{ github.token }}
+          scan-marker: src/kapibari-ask/requirements.lock
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: ask-image
+
+  deploy-backend:
+    name: Deploy backend
+    needs: [resolve, tests, native-backend]
+    if: >-
+      !cancelled() && needs.tests.result == 'success' && needs.tests.outputs.backend_deploy == 'true'
+      && (needs.native-backend.result == 'success' || needs.native-backend.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: deploy
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source (deploy scripts at the tested sha)
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+      - name: Prepare SSH keys and config
+        uses: ./.github/actions/ssh-keys
+        with:
+          edge-key: ${{ secrets.KAPIBARI_EDGE_SSH_KEY }}
+          private-key: ${{ secrets.KAPIBARI_PRIVATE_SSH_KEY }}
+          known-hosts: ${{ secrets.KAPIBARI_SSH_KNOWN_HOSTS }}
+      - name: Deploy backend (by digest)
+        env:
+          SHA: ${{ inputs.sha }}
+          BACKEND_IMAGE: ${{ needs.native-backend.outputs.backend_digest && format('ghcr.io/janake/kapibari-build/kapibari-backend@{0}', needs.native-backend.outputs.backend_digest) || '' }}
+          EDGE_HOST: ${{ secrets.KAPIBARI_EDGE_HOST }}
+          EDGE_USER: ${{ secrets.KAPIBARI_EDGE_USER }}
+          PRIVATE_HOST: ${{ secrets.KAPIBARI_PRIVATE_HOST }}
+          PRIVATE_USER: ${{ secrets.KAPIBARI_PRIVATE_USER }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          VAULT_ID: ${{ secrets.KAPIBARI_VAULT_ID }}
+          APM_AUTH_SECRET_NAME: ${{ secrets.KAPIBARI_APM_AUTH_SECRET_NAME }}
+          DB_WALLET_B64: ${{ secrets.KAPIBARI_UAT_WALLET_B64 }}
+          DB_PASSWORD: ${{ secrets.KAPIBARI_UAT_DB_PASSWORD }}
+          OCI_NOTIFICATION_TOPIC_OCID: ${{ secrets.KAPIBARI_MONITORING_TOPIC_OCID }}
+          LOGGING_DG_PRIVATE: ${{ secrets.KAPIBARI_LOGGING_DG_PRIVATE }}
+        run: bash "${CI_SCRIPTS}/run-logged.sh" deploy-backend bash src/scripts/ci/deploy-backend.sh
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: deploy-backend
+
+  deploy-edge:
+    name: Deploy edge (web + gateway)
+    needs: [resolve, tests, web-image, native-gateway]
+    if: >-
+      !cancelled() && needs.tests.result == 'success' && needs.tests.outputs.edge_deploy == 'true'
+      && (needs.web-image.result == 'success' || needs.web-image.result == 'skipped')
+      && (needs.native-gateway.result == 'success' || needs.native-gateway.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: deploy
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source (deploy scripts at the tested sha)
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+      - name: Prepare SSH keys and config
+        uses: ./.github/actions/ssh-keys
+        with:
+          edge-key: ${{ secrets.KAPIBARI_EDGE_SSH_KEY }}
+          private-key: ${{ secrets.KAPIBARI_PRIVATE_SSH_KEY }}
+          known-hosts: ${{ secrets.KAPIBARI_SSH_KNOWN_HOSTS }}
+      - name: Deploy edge (by digest)
+        env:
+          SHA: ${{ inputs.sha }}
+          WEB_IMAGE: ${{ needs.web-image.outputs.digest && format('ghcr.io/janake/kapibari-build/kapibari-web@{0}', needs.web-image.outputs.digest) || '' }}
+          GATEWAY_IMAGE: ${{ needs.native-gateway.outputs.gateway_digest && format('ghcr.io/janake/kapibari-build/kapibari-gateway@{0}', needs.native-gateway.outputs.gateway_digest) || '' }}
+          EDGE_HOST: ${{ secrets.KAPIBARI_EDGE_HOST }}
+          EDGE_USER: ${{ secrets.KAPIBARI_EDGE_USER }}
+          PRIVATE_HOST: ${{ secrets.KAPIBARI_PRIVATE_HOST }}
+          PRIVATE_USER: ${{ secrets.KAPIBARI_PRIVATE_USER }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          VAULT_ID: ${{ secrets.KAPIBARI_VAULT_ID }}
+          APM_AUTH_SECRET_NAME: ${{ secrets.KAPIBARI_APM_AUTH_SECRET_NAME }}
+          OCI_NOTIFICATION_TOPIC_OCID: ${{ secrets.KAPIBARI_MONITORING_TOPIC_OCID }}
+        run: bash "${CI_SCRIPTS}/run-logged.sh" deploy-edge bash src/scripts/ci/deploy-edge.sh
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: deploy-edge
+
+  # A privát host közös a backenddel: az ask-deploy a backend-deploy UTÁN fut (sorosítás), de attól
+  # függetlenül (ask-hiba nem érinti a backendet).
+  deploy-ask:
+    name: Deploy ask
+    needs: [resolve, tests, ask-image, deploy-backend]
+    if: >-
+      !cancelled() && needs.tests.result == 'success' && needs.tests.outputs.ask_deploy == 'true'
+      && (needs.ask-image.result == 'success' || needs.ask-image.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: deploy
+    permissions:
+      contents: read
+    env:
+      CI_SCRIPTS: ${{ github.workspace }}/.github/scripts
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout private source (deploy scripts at the tested sha)
+        uses: ./.github/actions/src
+        with:
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: ${{ inputs.sha }}
+      - name: Prepare SSH keys and config
+        uses: ./.github/actions/ssh-keys
+        with:
+          edge-key: ${{ secrets.KAPIBARI_EDGE_SSH_KEY }}
+          private-key: ${{ secrets.KAPIBARI_PRIVATE_SSH_KEY }}
+          known-hosts: ${{ secrets.KAPIBARI_SSH_KNOWN_HOSTS }}
+      - name: Deploy ask (by digest)
+        env:
+          SHA: ${{ inputs.sha }}
+          ASK_IMAGE: ${{ needs.ask-image.outputs.digest && format('ghcr.io/janake/kapibari-build/kapibari-ask@{0}', needs.ask-image.outputs.digest) || '' }}
+          EDGE_HOST: ${{ secrets.KAPIBARI_EDGE_HOST }}
+          EDGE_USER: ${{ secrets.KAPIBARI_EDGE_USER }}
+          PRIVATE_HOST: ${{ secrets.KAPIBARI_PRIVATE_HOST }}
+          PRIVATE_USER: ${{ secrets.KAPIBARI_PRIVATE_USER }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          ASK_ANTHROPIC_SECRET_OCID: ${{ secrets.ASK_ANTHROPIC_SECRET_OCID }}
+        run: bash "${CI_SCRIPTS}/run-logged.sh" deploy-ask bash src/scripts/ci/deploy-ask.sh
+      - name: Finish
+        if: always()
+        uses: ./.github/actions/finish
+        with:
+          recipient: ${{ vars.CI_AGE_RECIPIENT }}
+          name: deploy-ask
+
+  # Egyetlen élő smoke a deployok után (nem komponensenként).
+  e2e-live:
+    name: E2E live
+    needs: [resolve, deploy-backend, deploy-edge, deploy-ask]
+    if: >-
+      !cancelled() && (needs.deploy-backend.result == 'success' || needs.deploy-edge.result == 'success'
+      || needs.deploy-ask.result == 'success')
+    uses: ./.github/workflows/e2e-live.yml
+    permissions:
+      contents: read
+    with:
+      sha: ${{ inputs.sha }}
+
+  # Mobil-változásnál az APK-build külön futásként indul (hosszú; nem tartja fel a deploy-státuszt).
+  android-kick:
+    name: Kick Android build
+    needs: [resolve, tests]
+    if: needs.tests.result == 'success' && needs.tests.outputs.mobile == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch android.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha }}
+        run: gh workflow run android.yml --repo "${GITHUB_REPOSITORY}" --ref main -f "sha=${SHA}"
+
+  report:
+    name: Report status
+    if: always()
+    needs: [resolve, tests, native-backend, native-gateway, web-image, ask-image, deploy-backend, deploy-edge, deploy-ask, e2e-live]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ci
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Skipped (guard)
+        if: needs.resolve.outputs.deploy_ok == 'false' && needs.resolve.outputs.write_status == 'yes'
+        env:
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+          SHA: ${{ inputs.sha }}
+          REASON: ${{ needs.resolve.outputs.reason }}
+        run: |
+          [[ "${REASON}" =~ ^[a-z-]{1,40}$ ]] || REASON=guard
+          bash .github/scripts/status.sh "${SHA}" kapibari/deploy error "skipped: ${REASON} sha=${SHA}"
+      - name: Write kapibari/deploy status
+        if: needs.resolve.outputs.deploy_ok == 'true' || needs.resolve.result != 'success'
+        env:
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+          CONTEXT: kapibari/deploy
+          SHA: ${{ inputs.sha }}
+          VALIDATED: ${{ needs.resolve.outputs.validated }}
+          FAILED_EXTRA: ${{ needs.tests.outputs.failed }}
+          EXCLUDE: e2e-live
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: bash .github/scripts/report.sh
+      - name: Write kapibari/e2e-live status
+        if: needs.resolve.outputs.deploy_ok == 'true' && (needs.e2e-live.result == 'success' || needs.e2e-live.result == 'failure')
+        env:
+          KAPIBARI_STATUS_TOKEN: ${{ secrets.KAPIBARI_STATUS_TOKEN }}
+          SHA: ${{ inputs.sha }}
+          RESULT: ${{ needs.e2e-live.result }}
+        run: bash .github/scripts/status.sh "${SHA}" kapibari/e2e-live "${RESULT}" "live e2e ${RESULT} sha=${SHA}"
