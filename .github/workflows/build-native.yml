@@ -19,6 +19,13 @@ name: Build native images
 # pull_request / pull_request_target trigger. Tesztek itt NEM futnak — a privát
 # CI már lefuttatta őket a natív build előtt.
 #
+# KAP-845: opcionális 'deploy' bemenet (alapértelmezés: false). Ha 'true' (és push=true,
+# a component backend vagy both, a backend build sikeres), a dispatch-deploy job a
+# DEPLOY_DISPATCH_TOKEN secrettel (fine-grained PAT, csak janake/kapibari, Actions:
+# Read and write) elindítja a janake/kapibari deploy-backend.yml workflow-t
+# image_tag=ci_gate=<sha> bemenettel — így a privát CI-nek nem kell végigvárnia a buildet.
+# A deploy-backend maga ellenőrzi (ci_gate), hogy a SHA CI-futása sikeres-e.
+#
 # A nyilvános repo futási logjai NYILVÁNOSAK: a Maven/native-image kimenet ezért
 # fájlba megy, a logba csak a vége kerül (hibánál hosszabb részlet). Artifact
 # feltöltés nincs.
@@ -50,6 +57,11 @@ on:
         required: false
         type: boolean
         default: false
+      deploy:
+        description: "KAP-845: sikeres backend build után a privát deploy-backend workflow indítása ('true'/'false')"
+        required: false
+        type: string
+        default: 'false'
 
 # Legszűkebb default; packages: write csak a build jobon.
 permissions:
@@ -201,3 +213,41 @@ jobs:
       - name: Remove private source checkout
         if: always()
         run: rm -rf "${GITHUB_WORKSPACE:?}/${SRC_DIR}"
+
+  # KAP-845: a sikeres backend build után a privát repo deploy-backend workflow-ját
+  # indítja (a privát CI már nem várja ki a buildet). Nincs GITHUB_TOKEN-jog: csak a
+  # DEPLOY_DISPATCH_TOKEN secretet használja. Biztonság: ebben a repóban nincs
+  # pull_request / pull_request_target / workflow_run trigger (csak workflow_dispatch),
+  # ezért fork-PR nem érheti el a secretet; a SHA-t itt újra validáljuk.
+  dispatch-deploy:
+    name: Dispatch backend deploy
+    needs: [validate, build]
+    # A build matrix: a 'build' job akkor sikeres, ha minden komponens sikeres; a
+    # backendet csak akkor deploy-oljuk, ha az része volt a futásnak.
+    if: >-
+      ${{ inputs.deploy == 'true' && inputs.push && (inputs.component == 'backend' || inputs.component == 'both') &&
+      needs.build.result == 'success' && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Dispatch janake/kapibari deploy-backend
+        env:
+          DEPLOY_DISPATCH_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          [ -n "${DEPLOY_DISPATCH_TOKEN}" ] || { echo "::error::A DEPLOY_DISPATCH_TOKEN secret nincs beállítva ebben a repóban."; exit 1; }
+          [[ "${SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Érvénytelen sha."; exit 1; }
+          # A token 0600-as fejléc-fájlban megy, nem a parancssorban (sosem kerül a logba).
+          hdr="$(mktemp)"
+          trap 'rm -f "${hdr}"' EXIT
+          ( umask 077; printf 'Authorization: Bearer %s\n' "${DEPLOY_DISPATCH_TOKEN}" > "${hdr}" )
+          code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H @"${hdr}" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+            -d "{\"ref\":\"main\",\"inputs\":{\"image_tag\":\"${SHA}\",\"ci_gate\":\"${SHA}\"}}" \
+            https://api.github.com/repos/janake/kapibari/actions/workflows/deploy-backend.yml/dispatches)"
+          case "${code}" in
+            200|204) echo "deploy-backend dispatch elküldve (${SHA:0:7})." ;;
+            *) echo "::error::A deploy-backend dispatch sikertelen (HTTP ${code})."; exit 1 ;;
+          esac
